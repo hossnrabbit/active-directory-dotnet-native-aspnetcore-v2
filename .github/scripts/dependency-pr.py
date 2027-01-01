@@ -18,6 +18,10 @@ def quoted(text):
 
 changes = "\n".join(f"* `{c['path']}`: {c['package']} {c['old']} -> {c['new']}"
                     for c in plan["changes"] + plan["required"])
+for a in plan["additions"]:
+    links = ", ".join(f"[{u.rsplit('/', 1)[1].upper()}]({u})" for u in a["advisories"])
+    changes += (f"\n* `{a['path']}`: add {a['package']} {a['new']}. The update would otherwise restore "
+                f"vulnerable {a['resolved']} transitively ({links}).")
 template = template.replace("* ...", changes, 1).replace("[ ] No", "[x] No")
 template = template.replace("[ ] Other... Please describe:", "[x] Other: Dependency maintenance")
 template = template.replace("git clone [repo-address]", f"git clone https://github.com/{plan['repo']}.git")

@@ -18,7 +18,7 @@ No tracked NuGet locks, test projects, agent definitions or protected pipeline Y
 
 [Update MSAL and Microsoft.Identity.Web](../.github/workflows/maintenance-update.yml) runs every Monday and on demand from the default branch.
 
-1. **Plan (Linux, AI).** Finds newer verified stable releases. Stops with `skip` when everything is current or any open PR touches the same projects. Otherwise an AI planner proposes versions from the verified releases and their notes. A trial restore checks them for conflicts and for new or worse advisories. If that fails, the planner gets one more try with an earlier verified release that is still newer than today's pins.
+1. **Plan (Linux, AI).** Finds newer verified stable releases. Stops with `skip` when everything is current or any open PR touches the same projects. Otherwise an AI planner proposes versions from the verified releases and their notes. A trial restore checks them for conflicts and for new or worse advisories, and references patched versions of vulnerable transitive packages where they exist. If that still fails, the planner gets one more try with an earlier verified release that is still newer than today's pins.
 2. **Test the version changes alone (Windows, no credentials).** Builds and tests the exact base and the candidate, then records only the differences plus SDK API changes.
 3. **Adapt (Linux, AI).** An AI planner diagnoses the upgrade from that evidence. A separate AI implementer writes the edits it planned. If there are edits, they are tested and may be repaired **once**.
 4. **Validate (Windows, no credentials, no AI).** Applies the final candidate to a clean checkout, then checks scope, advisories, builds and tests, and records the Git tree.
