@@ -192,7 +192,11 @@ namespace TodoListClient
 
             string loginHint = account?.Username;
             string domainHint = IsConsumerAccount(account) ? "consumers" : "organizations";
-            string extraQueryParameters = $"claims={claims}&domainHint={domainHint}";
+            var extraQueryParameters = new Dictionary<string, (string value, bool includeInCacheKey)>
+            {
+                { "claims", (claims, false) },
+                { "domainHint", (domainHint, false) }
+            };
 
             if (proposedAction == "forceRefresh")
             {
