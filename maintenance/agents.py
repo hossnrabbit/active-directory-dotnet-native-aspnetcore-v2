@@ -97,18 +97,28 @@ def release_notes(contents, options):
 def probe(contents, plan, base_audit):
     """Restore the proposed pins without building, and compare advisories with the base."""
     with tempfile.TemporaryDirectory(prefix="maintenance-probe-") as folder:
-        def write(changes):
+        def write(changes, additions=()):
             for path, data in contents.items():
                 file = Path(folder) / path
                 file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_bytes(d.set_pins(data, [c for c in changes if c["path"] == path]))
+                pins = d.set_pins(data, [c for c in changes if c["path"] == path])
+                file.write_bytes(d.add_references(pins, [a for a in additions if a["path"] == path]))
         write(plan["changes"])
         required = []
         for path in sorted(d.selected(plan["changes"])):
             assets, _ = audit.restore(folder, path)
             required += audit.required_updates(assets, path, contents[path])
         write(plan["changes"] + required)
-        return required, audit.compare(base_audit, audit.audit(folder))
+        additions, report = [], audit.compare(base_audit, audit.audit(folder))
+        if report["regressions"]:
+            try:
+                additions = audit.patched_additions(folder, report["regressions"])
+            except d.Blocked as exc:
+                print(f"No patched version to reference: {exc}")
+                return required, [], report
+            write(plan["changes"] + required, additions)
+            report = audit.compare(base_audit, audit.audit(folder))
+        return required, additions, report
 
 
 PLAN_TASK = """Read releases.json, release-notes.json, current-pins.json and the project files. Propose the identity
@@ -126,7 +136,7 @@ def make_plan(base, repo, workspace):
     d.require(not any(p.endswith(b"packages.lock.json") for p in d.git("ls-files", "-z").split(b"\0")),
               "a NuGet lockfile was added; extend the updater to refresh it before updating")
     result = {"schema": 2, "repo": repo, "branch": branch, "base": base, "status": "skip",
-              "reason": "current", "rationale": "", "evidence": {}, "changes": [], "required": [],
+              "reason": "current", "rationale": "", "evidence": {}, "changes": [], "required": [], "additions": [],
               "excluded": {}, "overlap": []}
     options = d.release_options(contents)
     if not options:
@@ -158,7 +168,7 @@ def make_plan(base, repo, workspace):
                     file.write_bytes(data)
                 base_audit = audit.audit(folder)
         try:
-            plan["required"], report = probe(contents, plan, base_audit)
+            plan["required"], plan["additions"], report = probe(contents, plan, base_audit)
             problem, paths = report["regressions"], {r["path"] for r in report["regressions"]}
         except audit.RestoreFailed as exc:
             problem, paths = str(exc), d.selected(changes)
@@ -206,7 +216,8 @@ def repair(plan, candidate, evidence, previous, workspace):
     for name in d.git("ls-files", "-z", "--", "tests/sample", *d.PROJECTS).decode().split("\0")[:-1]:
         agent.put(name, d.git("show", f"{base}:{name}").decode("utf-8-sig"))
     agent.put("editable.json", sorted(source))
-    agent.put("upgrade.json", {"changes": plan["changes"], "required": plan["required"], "rationale": plan["rationale"]})
+    agent.put("upgrade.json", {"changes": plan["changes"], "required": plan["required"],
+                              "additions": plan["additions"], "rationale": plan["rationale"]})
     if previous:
         agent.put("previous-attempt.json", previous)
 

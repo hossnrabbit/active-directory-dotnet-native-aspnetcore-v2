@@ -321,6 +321,50 @@ def literal_pin(data, package):
     return found[0][2].decode()
 
 
+def in_range(v, expression):
+    """Whether a version is inside a GitHub advisory range such as '>= 8.0.0, <= 8.0.4'."""
+    compare = {"=": int.__eq__, ">": int.__gt__, ">=": int.__ge__, "<": int.__lt__, "<=": int.__le__}
+    for part in expression.split(","):
+        operator, _, bound = part.strip().partition(" ")
+        require(operator in compare, "unrecognized advisory range")
+        a, b = version(v), version(bound.strip())
+        if not compare[operator]((a > b) - (a < b), 0):
+            return False
+    return True
+
+
+def patched(package, resolved, advisories):
+    """Lowest version that GitHub's advisories say fixes the resolved one, if NuGet lists it."""
+    floor = resolved
+    for url in advisories:
+        name = url.rsplit("/", 1)[1]
+        require(re.fullmatch(r"ghsa(-[0-9a-z]{4}){3}", name, re.I), "unrecognized advisory")
+        fixes = [v["first_patched_version"] for v in github(f"advisories/{name}")["vulnerabilities"]
+                 if v["package"]["ecosystem"] == "nuget" and v["package"]["name"].lower() == package.lower()
+                 and in_range(resolved, v["vulnerable_version_range"])]
+        require(fixes and all(fixes), f"no patched version of {package} {resolved} for {name}")
+        floor = max([floor, *fixes], key=version)
+    require(version(floor) > version(resolved) and floor in stable_versions(package),
+            f"patched version of {package} is not listed")
+    return floor
+
+
+def reference(addition):
+    return f'<PackageReference Include="{addition["package"]}" Version="{addition["new"]}" />'.encode()
+
+
+def add_references(data, additions):
+    """Insert each patched transitive package on its own line before the first identity reference."""
+    for a in additions:
+        first = min(m.start() for p in PACKAGES for m in pattern(p).finditer(data))
+        line = data.rfind(b"\n", 0, first) + 1
+        indent = data[line:first]
+        require(not indent.strip(), "identity reference does not start its line")
+        newline = b"\r\n" if data[:line].endswith(b"\r\n") else b"\n"
+        data = data[:line] + indent + reference(a) + newline + data[line:]
+    return data
+
+
 def validated(plan, base):
     require(plan["schema"] == 2 and plan["status"] == "update" and not plan["overlap"]
             and plan["base"] == base, "not an update plan for the trusted base")
@@ -334,6 +378,15 @@ def validated(plan, base):
                 and c["path"] in selected(changes) and not c["package"].lower().startswith("microsoft.identity")
                 and literal_pin(contents[c["path"]], c["package"]) == c["old"]
                 and version(c["new"]) > version(c["old"]), "invalid required dependency update")
+        seen.add(key)
+    for a in plan["additions"]:
+        key = (a["path"], a["package"])
+        require(set(a) == {"path", "package", "resolved", "new", "advisories"} and key not in seen
+                and a["path"] in selected(changes) and a["advisories"]
+                and re.fullmatch(r"[A-Za-z0-9_.-]+", a["package"])
+                and not a["package"].lower().startswith("microsoft.identity")
+                and f'"{a["package"]}"'.lower().encode() not in contents[a["path"]].lower()
+                and version(a["new"]) > version(a["resolved"]), "invalid patched dependency")
         seen.add(key)
     return contents, changes + plan["required"]
 
@@ -404,7 +457,8 @@ def set_pins(data, changes):
 
 def render(plan, edits, base):
     contents, changes = validated(plan, base)
-    outputs = {path: set_pins(contents[path], [c for c in changes if c["path"] == path])
+    outputs = {path: add_references(set_pins(contents[path], [c for c in changes if c["path"] == path]),
+                                    [a for a in plan["additions"] if a["path"] == path])
                for path in selected(changes)}
     originals = {path: contents[path] for path in outputs}
     if edits:
@@ -467,7 +521,12 @@ def check(plan, base, edits=None):
     for path in paths:
         data = regular(path).read_bytes()
         if path in PROJECTS:
-            validate_bytes(path, originals[path], data, [c for c in changes if c["path"] == path])
+            pins_only = data
+            for a in plan["additions"]:
+                if a["path"] == path:
+                    require(pins_only.count(reference(a)) == 1, "missing or repeated patched dependency")
+                    pins_only = re.sub(rb"[ \t]*" + re.escape(reference(a)) + rb"\r?\n", b"", pins_only)
+            validate_bytes(path, originals[path], pins_only, [c for c in changes if c["path"] == path])
         require(normalize(data) == normalize(outputs[path]), f"candidate bytes differ from the proposal: {path}")
 
 
@@ -478,6 +537,8 @@ def recheck(plan, edits, repo, base):
     for package, item in plan["evidence"].items():
         require(item["version"] in stable_versions(package), f"release is no longer listed: {package}")
         require(published(package, item["version"]) == item, f"release evidence changed: {package}")
+    for a in plan["additions"]:
+        require(patched(a["package"], a["resolved"], a["advisories"]) == a["new"], "advisory evidence changed")
     prs = overlaps(repo, plan["branch"], set(render(plan, edits, base)[1]))
     if prs:
         raise Overlap("open PR now overlaps: " + ", ".join(f"#{n}" for n in prs))

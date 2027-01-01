@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 import zipfile
 
 import agents
@@ -41,7 +42,7 @@ def proposal(contents=CONTENTS, version="99.0.0"):
 def plan(base=BASE, contents=CONTENTS):
     evidence, changes = d.select(contents, options(contents), proposal(contents))
     return {"schema": 2, "repo": REPO, "branch": "master", "base": base, "status": "update", "overlap": [],
-            "rationale": "", "evidence": evidence, "changes": changes, "required": [], "excluded": {}}
+            "rationale": "", "evidence": evidence, "changes": changes, "required": [], "additions": [], "excluded": {}}
 
 
 def pinned(version):
@@ -166,8 +167,8 @@ class Planning(unittest.TestCase):
 
     def test_rejected_release_falls_back_once_to_an_earlier_one(self):
         path = next(iter(d.PROJECTS))
-        bad = ([], {"regressions": [{"path": p} for p in d.PROJECTS]})
-        good = ([], {"regressions": [], "baseline": 1, "candidate": 0})
+        bad = ([], [], {"regressions": [{"path": p} for p in d.PROJECTS]})
+        good = ([], [], {"regressions": [], "baseline": 1, "candidate": 0})
         answers = [{"reason": "r", "updates": proposal()}, {"reason": "r", "updates": proposal(version="98.0.0")}]
         fallback = self.make(FakeAgent(*answers), probes=[bad, good])
         self.assertEqual({"98.0.0"}, {c["new"] for c in fallback["changes"]})
@@ -211,6 +212,18 @@ class Evidence(unittest.TestCase):
                f"from 99.1.0 to {old}. Reference the package directly from the project."}
         self.assertEqual([{"path": path, "package": "Newtonsoft.Json", "old": old, "new": "99.1.0"}],
                          audit.required_updates(self.assets(log), path, CONTENTS[path]))
+
+    def test_patched_version_comes_from_the_matching_advisory_range(self):
+        def fix(vulnerable, first):
+            return {"package": {"ecosystem": "nuget", "name": "Lib"}, "vulnerable_version_range": vulnerable,
+                    "first_patched_version": first}
+        advisory = {"vulnerabilities": [fix(">= 8.0.0, <= 8.0.4", "8.0.5"), fix(">= 6.0.0, < 6.0.10", "6.0.10")]}
+        url = ["https://github.com/advisories/ghsa-aaaa-bbbb-cccc"]
+        with patch.object(d, "github", return_value=advisory), \
+             patch.object(d, "stable_versions", return_value=["8.0.5", "6.0.10"]):
+            self.assertEqual("6.0.10", d.patched("Lib", "6.0.5", url))
+            with self.assertRaisesRegex(d.Blocked, "no patched version"):
+                d.patched("Lib", "6.0.10", url)
 
     def test_diagnosis_reports_only_upgrade_regressions(self):
         def report(functional, *lines):
@@ -297,6 +310,20 @@ class Candidate(unittest.TestCase):
         for field, value in (("new", "1.0.0"), ("package", "Unused.Package"), ("package", d.CLIENT)):
             bad = copy.deepcopy(self.plan)
             bad["required"][0][field] = value
+            with self.assertRaises(d.Blocked):
+                d.validated(bad, self.base)
+
+    def test_patched_transitive_dependency_is_added_exactly(self):
+        for path in d.PROJECTS:
+            self.plan["additions"] = [{"path": path, "package": "Patched.Lib", "resolved": "1.0.0", "new": "1.0.1",
+                                       "advisories": ["https://github.com/advisories/ghsa-aaaa-bbbb-cccc"]}]
+            d.apply(self.plan)
+            d.check(self.plan, self.base)
+            ET.parse(path)
+            self.git("checkout", "--", ".")
+        for package, new in ((d.CLIENT, "1.0.1"), ("newtonsoft.json", "99.0.0"), ("Patched.Lib", "1.0.0")):
+            bad = copy.deepcopy(self.plan)
+            bad["additions"][0].update(path=next(iter(d.PROJECTS)), package=package, new=new)
             with self.assertRaises(d.Blocked):
                 d.validated(bad, self.base)
 

@@ -29,6 +29,9 @@ Keep PLAN and EDITS outside the checkout. Both are in the workflow artifacts (`c
 * **Scope.** Version pins already present in the four projects, and production `.cs` files that the upgrade planner
   named. Tests, tooling, configuration, `Properties/`, runtimes and unused packages cannot change.
 * **Required dependencies.** A non-identity pin moves only when NuGet reports it as too low (NU1605) for the update.
+* **Patched transitive packages.** If the update would bring in a vulnerable transitive package, the project gets a
+  direct reference to the first patched version named by the GitHub advisory. The audit then runs again. Only
+  packages already in the restored graph qualify.
 * **Advisories.** New or more severe findings block, at any severity. So does a restore that did not run the audit or
   could not reach advisory data.
 * **Lockfiles.** The repository has none. If one is added, planning stops until the updater can refresh it.
