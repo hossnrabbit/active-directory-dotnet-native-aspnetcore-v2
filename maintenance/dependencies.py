@@ -1,4 +1,4 @@
-"""Read-only planner and bounded candidate tools for the four executable samples."""
+"""Release evidence and bounded candidate tools for the four executable samples."""
 
 import argparse
 import gzip
@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -34,10 +35,19 @@ NUGET = "https://api.nuget.org"
 REG = NUGET + "/v3/registration5-gz-semver2"
 STABLE = r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2,3}"
 SHA = r"[0-9a-f]{40}"
+MAX_GAP = 10
 
 
 class Blocked(ValueError):
     pass
+
+
+class Overlap(Blocked):
+    pass
+
+
+ERRORS = (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError, EOFError,
+          http.client.HTTPException, subprocess.SubprocessError, ET.ParseError, zipfile.BadZipFile)
 
 
 def require(condition, reason):
@@ -79,7 +89,9 @@ def fetch(url, limit):
     return data
 
 
-def newest(package, get_json):
+def stable_versions(package, get_json=None):
+    """Listed stable versions, newest first."""
+    get_json = get_json or (lambda url: json.loads(fetch(url, 16_000_000)))
     prefix = f"{REG}/{package.lower()}/"
     index = get_json(prefix + "index.json")
     require(len(index["items"]) == index["count"] > 0, "incomplete NuGet registration")
@@ -100,11 +112,26 @@ def newest(package, get_json):
                 version(v)
                 versions.append(v)
     require(versions, f"no listed stable release: {package}")
-    return max(versions, key=version)
+    return sorted(versions, key=version, reverse=True)
 
 
-def published(package):
-    v = newest(package, lambda url: json.loads(fetch(url, 16_000_000)))
+def unreleased_commits(repo, built, tagged):
+    """Commits in the release tag that the package was built without.
+
+    MSAL.NET often tags a changelog commit after building. Accept only a build
+    that the tag provably contains, and keep the difference for reviewers.
+    """
+    if built == tagged:
+        return []
+    diff = github(f"repos/{repo}/compare/{built}...{tagged}")
+    require(diff["status"] == "ahead" and diff["behind_by"] == 0
+            and diff["merge_base_commit"]["sha"] == built
+            and len(diff["commits"]) == diff["ahead_by"] <= MAX_GAP,
+            "package source commit is not in the release tag history")
+    return [c["sha"] for c in diff["commits"]]
+
+
+def published(package, v):
     slug = package.lower()
     url = f"{NUGET}/v3-flatcontainer/{slug}/{v}/{slug}.{v}.nupkg"
     data = fetch(url, 40_000_000)
@@ -130,10 +157,10 @@ def published(package):
     tag = github(f"repos/{repo}/git/ref/tags/{v}")["object"]
     if tag["type"] == "tag" and re.fullmatch(SHA, tag["sha"]):
         tag = github(f"repos/{repo}/git/tags/{tag['sha']}")["object"]
-    require(tag["type"] == "commit" and tag["sha"] == commit,
-            f"release tag differs from package source commit: {package}")
+    require(tag["type"] == "commit" and re.fullmatch(SHA, tag["sha"]), f"unresolved release tag: {package}")
     return {"version": v, "url": url, "sha256": hashlib.sha256(data).hexdigest(),
             "release": f"https://github.com/{repo}/releases/tag/{v}", "commit": commit,
+            "tag": tag["sha"], "unreleased": unreleased_commits(repo, commit, tag["sha"]),
             "frameworks": frameworks}
 
 
@@ -208,44 +235,107 @@ def overlaps(repo, branch, paths):
     return sorted(matches)
 
 
+def identity_pins(contents):
+    return {path: inventory(data, path) for path, data in contents.items()}
+
+
+def release_options(contents, excluded=None, versions=stable_versions, evidence=published):
+    """Up to two verified releases per repository, newest first; empty when current."""
+    excluded = excluded or {}
+    pins = identity_pins(contents)
+    options = {}
+    for repo in sorted(set(PACKAGES.values())):
+        used = {(path, p): v for path, item in pins.items() for p, v in item.items() if PACKAGES[p] == repo}
+        if not used:
+            continue
+        packages = sorted({p for _, p in used})
+        listed = [versions(p) for p in packages]
+        # Packages built from one repository release together and depend on each other exactly.
+        common = [v for v in listed[0] if all(v in other for other in listed[1:])]
+        current = [version(v) for v in used.values()]
+        newer = [v for v in common if version(v) >= max(current) and version(v) > min(current)]
+        verified, rejected = [], []
+        for v in [v for v in newer if v not in excluded.get(repo, [])][:4]:
+            try:
+                found = {p: evidence(p, v) for p in packages}
+                for path, p in used:
+                    require(compatible(PROJECTS[path], found[p]["frameworks"]),
+                            f"{p} {v}: no supported asset for {PROJECTS[path]}")
+            except Blocked as exc:
+                rejected.append(f"{v}: {exc}")
+                continue
+            except urllib.error.HTTPError as exc:
+                require(exc.code == 404, f"NuGet evidence unavailable: HTTP {exc.code}")
+                rejected.append(f"{v}: package content is not available")
+                continue
+            verified.append({"version": v, "packages": found})
+            if len(verified) == 2:
+                break
+        require(verified or not newer, f"no verified compatible release of {repo}: " + "; ".join(rejected))
+        if verified:
+            options[repo] = {"releases": verified, "rejected": rejected}
+    return options
+
+
 def changes_for(contents, evidence):
     changes = []
-    for path in sorted(contents):
-        for package, old in sorted(inventory(contents[path], path).items()):
+    for path, pins in sorted(identity_pins(contents).items()):
+        for package, old in sorted(pins.items()):
+            if package not in evidence:
+                continue
             item = evidence[package]
             new = item["version"]
-            require(version(new) >= version(old), f"feed would downgrade {package} in {path}")
+            require(version(new) >= version(old), f"update would downgrade {package} in {path}")
             require(compatible(PROJECTS[path], item["frameworks"]),
-                    f"{package} {new}: no supported asset for {PROJECTS[path]}; "
-                    "runtime migration needs documented release evidence and separate maintainer review")
+                    f"{package} {new}: no supported asset for {PROJECTS[path]}")
             if version(new) > version(old):
                 changes.append({"path": path, "package": package, "old": old, "new": new})
     return changes
 
 
-def make_plan(base, repo, contents, get_evidence=published, get_base=remote_base, get_overlap=overlaps):
-    branch, tip = get_base(repo)
-    require(base == tip, "trusted base is not the remote default branch tip")
-    projects = {path: {"framework": PROJECTS[path], "pins": inventory(data, path)}
-                for path, data in contents.items()}
-    names = {p for item in projects.values() for p in item["pins"]}
-    evidence = {p: get_evidence(p) for p in sorted(names)}
+def select(contents, options, updates):
+    """Independently turn an agent's proposed updates into exact pins and evidence."""
+    require(isinstance(updates, list) and updates, "proposal must list every eligible update")
+    chosen = {}
+    for item in updates:
+        require(isinstance(item, dict) and set(item) == {"path", "package", "new"}
+                and item["package"] in PACKAGES and item["path"] in contents, "invalid proposed update")
+        repo = PACKAGES[item["package"]]
+        require(chosen.setdefault(repo, item["new"]) == item["new"], f"use one version for all packages from {repo}")
+    evidence = {}
+    for repo, option in options.items():
+        match = [r for r in option["releases"] if r["version"] == chosen.get(repo)]
+        require(match, f"choose one of the verified releases of {repo}")
+        evidence.update(match[0]["packages"])
+    require(set(chosen) == set(options), "proposal includes a repository without a verified update")
     changes = changes_for(contents, evidence)
-    prs = get_overlap(repo, branch, {c["path"] for c in changes}) if changes else []
-    require((branch, tip) == get_base(repo), "default branch changed during planning")
-    reason = "overlap" if prs else ("updates available" if changes else "current")
-    return {"schema": 1, "repo": repo, "branch": branch, "base": base,
-            "status": "update" if changes and not prs else "skip", "reason": reason,
-            "projects": projects, "evidence": evidence, "changes": changes, "overlap": prs}
+    key = lambda c: (c["path"], c["package"], c["new"])
+    require(len(updates) == len(changes) and sorted(map(key, updates)) == sorted(map(key, changes)),
+            "proposal must contain exactly the packages below the chosen version in each project")
+    return evidence, changes
+
+
+def literal_pin(data, package):
+    found = list(pattern(package).finditer(data))
+    require(len(found) == 1, f"no single literal pin: {package}")
+    return found[0][2].decode()
 
 
 def validated(plan, base):
-    require(plan["schema"] == 1 and plan["status"] == "update" and not plan["overlap"]
+    require(plan["schema"] == 2 and plan["status"] == "update" and not plan["overlap"]
             and plan["base"] == base, "not an update plan for the trusted base")
     contents = baseline(base)
     changes = changes_for(contents, plan["evidence"])
     require(changes and changes == plan["changes"], "candidate instructions differ from inventory/evidence")
-    return contents, changes
+    seen = set()
+    for c in plan["required"]:
+        key = (c["path"], c["package"])
+        require(set(c) == {"path", "package", "old", "new"} and key not in seen
+                and c["path"] in selected(changes) and not c["package"].lower().startswith("microsoft.identity")
+                and literal_pin(contents[c["path"]], c["package"]) == c["old"]
+                and version(c["new"]) > version(c["old"]), "invalid required dependency update")
+        seen.add(key)
+    return contents, changes + plan["required"]
 
 
 def pattern(package):
@@ -263,25 +353,80 @@ def selected(changes):
     return {change["path"] for change in changes}
 
 
-def apply(plan):
-    base = git("rev-parse", "HEAD").decode().strip()
-    originals, changes = validated(plan, base)
-    outputs = {}
-    for path in sorted(selected(changes)):
-        file = Path(path)
-        require(not file.is_symlink() and file.resolve() == Path.cwd() / file,
-                f"not a regular checkout path: {path}")
-        data = file.read_bytes()
-        require(normalize(data) == normalize(originals[path]), f"sample differs from base: {path}")
-        for c in (c for c in changes if c["path"] == path):
-            def replace(m):
-                require(m[2].decode() == c["old"], "old version differs")
-                return m[1] + c["new"].encode() + m[3]
-            data, n = pattern(c["package"]).subn(replace, data)
-            require(n == 1, "pin location is ambiguous or unsupported")
-        outputs[file] = data
-    for file, data in outputs.items():
-        file.write_bytes(data)
+def sources(base):
+    """Production C# the implementer may edit. Tests, tooling, config and generated code are excluded."""
+    result = {}
+    for entry in git("ls-tree", "-r", "-z", base).split(b"\0")[:-1]:
+        info, name = entry.split(b"\t", 1)
+        path = name.decode("utf-8")
+        if (info.startswith(b"100644 blob") and path.endswith(".cs") and "/Properties/" not in path
+                and any(path.startswith(p.rsplit("/", 1)[0] + "/") for p in PROJECTS)):
+            result[path] = git("show", f"{base}:{path}").decode("utf-8")
+    return result
+
+
+def planned_paths(plan, source):
+    require(isinstance(plan, list) and len(plan) <= 10, "invalid agent plan")
+    paths = []
+    for item in plan:
+        require(isinstance(item, dict) and item.get("path") in source and item["path"] not in paths
+                and isinstance(item.get("reason"), str) and 0 < len(item["reason"].strip()) <= 2000,
+                "each planned change needs one exact editable source path and a reason")
+        paths.append(item["path"])
+    return set(paths)
+
+
+def edited(record, base, source):
+    """Render agent edits in memory; every planned file must change and nothing else may."""
+    require(record["base"] == base and isinstance(record["edits"], list) and len(record["edits"]) <= 40,
+            "invalid agent edits or base")
+    planned = planned_paths(record["plan"], source)
+    files = {}
+    for edit in record["edits"]:
+        require(isinstance(edit, dict) and set(edit) == {"path", "before", "after"}
+                and all(isinstance(v, str) for v in edit.values()), "invalid implementer edit")
+        path, before, after = edit["path"], edit["before"].replace("\r\n", "\n"), edit["after"].replace("\r\n", "\n")
+        require(path in planned and before.strip() and before != after and "\0" not in after
+                and len(before) + len(after) <= 24_000, "invalid implementer edit")
+        text = files.get(path, source[path])
+        require(text.count(before) == 1, f"edit must match exactly one source span: {path}")
+        files[path] = text.replace(before, after)
+    require(set(files) == planned and all(files[p] != source[p] for p in files), "missing planned change")
+    return files
+
+
+def set_pins(data, changes):
+    for c in changes:
+        require(literal_pin(data, c["package"]) == c["old"], "old version differs")
+        data = pattern(c["package"]).sub(lambda m: m[1] + c["new"].encode() + m[3], data)
+    return data
+
+
+def render(plan, edits, base):
+    contents, changes = validated(plan, base)
+    outputs = {path: set_pins(contents[path], [c for c in changes if c["path"] == path])
+               for path in selected(changes)}
+    originals = {path: contents[path] for path in outputs}
+    if edits:
+        source = sources(base)
+        for path, text in edited(edits, base, source).items():
+            outputs[path] = text.encode("utf-8")
+            originals[path] = source[path].encode("utf-8")
+    return originals, outputs, changes
+
+
+def regular(path):
+    file = Path(path)
+    require(not file.is_symlink() and file.resolve() == Path.cwd() / file, f"not a regular checkout path: {path}")
+    return file
+
+
+def apply(plan, edits=None):
+    originals, outputs, _ = render(plan, edits, git("rev-parse", "HEAD").decode().strip())
+    for path in outputs:
+        require(normalize(regular(path).read_bytes()) == normalize(originals[path]), f"sample differs from base: {path}")
+    for path, data in outputs.items():
+        Path(path).write_bytes(data)
 
 
 def validate_bytes(path, old, candidate, changes):
@@ -289,21 +434,22 @@ def validate_bytes(path, old, candidate, changes):
     new_pins = inventory(candidate, path)
     expected = dict(old_pins)
     for c in changes:
-        expected[c["package"]] = c["new"]
+        if c["package"] in PACKAGES:
+            expected[c["package"]] = c["new"]
     require(new_pins == expected, f"candidate package versions differ: {path}")
     # Mask approved version bytes in each input independently, not by running apply.
-    def masked(data, pins):
+    def masked(data, field):
         for c in changes:
             match, *rest = pattern(c["package"]).finditer(data)
-            require(not rest and match[2].decode() == pins[c["package"]], "ambiguous candidate pin")
+            require(not rest and match[2].decode() == c[field], "ambiguous candidate pin")
             data = data[:match.start(2)] + b"__PIN__" + data[match.end(2):]
         return normalize(data)
-    require(masked(old, old_pins) == masked(candidate, new_pins), f"non-version edit: {path}")
+    require(masked(old, "old") == masked(candidate, "new"), f"non-version edit: {path}")
 
 
-def check(plan, base):
-    originals, changes = validated(plan, base)
-    expected = selected(changes)
+def check(plan, base, edits=None):
+    originals, outputs, changes = render(plan, edits, base)
+    expected = set(outputs)
     require(not git("ls-files", "--others", "--exclude-standard", "-z"), "untracked candidate files")
     require(not (git("diff", "--cached", "--name-only", "-z", base, "--") and
                  git("diff", "--name-only", "-z", "--")), "mixed staged and unstaged candidate")
@@ -319,54 +465,53 @@ def check(plan, base):
         paths.add(path)
     require(paths == expected, "candidate file set does not equal the plan")
     for path in paths:
-        file = Path(path)
-        require(not file.is_symlink() and file.resolve() == Path.cwd() / file, "symlink in candidate path")
-        validate_bytes(path, originals[path], file.read_bytes(), [c for c in changes if c["path"] == path])
+        data = regular(path).read_bytes()
+        if path in PROJECTS:
+            validate_bytes(path, originals[path], data, [c for c in changes if c["path"] == path])
+        require(normalize(data) == normalize(outputs[path]), f"candidate bytes differ from the proposal: {path}")
+
+
+def recheck(plan, edits, repo, base):
+    """Refresh everything that could have changed since planning, without a new agent decision."""
+    require(repo == plan["repo"], "publication repository differs from plan")
+    require((plan["branch"], base) == remote_base(repo), "trusted base is not the remote default branch tip")
+    for package, item in plan["evidence"].items():
+        require(item["version"] in stable_versions(package), f"release is no longer listed: {package}")
+        require(published(package, item["version"]) == item, f"release evidence changed: {package}")
+    prs = overlaps(repo, plan["branch"], set(render(plan, edits, base)[1]))
+    if prs:
+        raise Overlap("open PR now overlaps: " + ", ".join(f"#{n}" for n in prs))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="command", required=True)
-    planner = subs.add_parser("plan")
-    planner.add_argument("--output", type=Path, required=True)
-    planner.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"))
     for name in ("apply", "check", "recheck"):
         sub = subs.add_parser(name)
         sub.add_argument("--plan", type=Path, required=True)
+        sub.add_argument("--edits", type=Path)
         if name != "apply":
             sub.add_argument("--base", required=True)
         if name == "recheck":
             sub.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"))
     args = parser.parse_args(argv)
-    if args.command == "plan":
-        result = {"schema": 1, "status": "blocked", "repo": args.repo}
     try:
         require(Path.cwd().resolve() == Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve(),
                 "run from the candidate repository root")
-        if args.command == "plan":
-            base = git("rev-parse", "HEAD").decode().strip()
-            result["base"] = base
-            result = make_plan(base, args.repo, baseline(base))
+        plan = json.loads(args.plan.read_text(encoding="utf-8"))
+        edits = json.loads(args.edits.read_text(encoding="utf-8")) if args.edits else None
+        if args.command == "apply":
+            apply(plan, edits)
         else:
-            plan = json.loads(args.plan.read_text(encoding="utf-8"))
-            if args.command == "apply":
-                apply(plan)
-            else:
-                check(plan, args.base)
-                if args.command == "recheck":
-                    require(args.repo == plan["repo"], "publication repository differs from plan")
-                    require(make_plan(args.base, args.repo, baseline(args.base)) == plan,
-                            "publication recheck differs from plan; stop")
-    except (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError, EOFError,
-            http.client.HTTPException, subprocess.SubprocessError, ET.ParseError, zipfile.BadZipFile) as exc:
-        if args.command != "plan":
-            print(f"blocked: {exc}", file=sys.stderr)
-            return 1
-        result["reason"] = str(exc)
-    if args.command == "plan":
-        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        print(f"{result['status']}: {result['reason']}")
-        return int(result["status"] == "blocked")
+            check(plan, args.base, edits)
+            if args.command == "recheck":
+                recheck(plan, edits, args.repo, args.base)
+    except Overlap as exc:
+        print(f"skip: {exc}")
+        return 3
+    except ERRORS as exc:
+        print(f"blocked: {exc}", file=sys.stderr)
+        return 1
     print(f"{args.command}: passed")
     return 0
 

@@ -2,7 +2,7 @@
 
 Inventory baseline: upstream `master` at `287e1c11c2c0a9713627063df7d90d3d00c8cfb2`.
 Design reference: [maintenance harness, publisher and Azure pipeline at 6d7240e](https://github.com/Azure-Samples/active-directory-aspnetcore-webapp-openidconnect-v2/tree/6d7240ee0aebf52c260a26e65c6d212d643468f1).
-The updater here is deterministic; it does not need an AI credential, execute proposed repair scripts, approve PRs or merge.
+The updater uses AI to choose versions and adapt source code. Deterministic code decides what is acceptable and publishes it.
 
 | Sample / entry | Direct identity dependencies (NuGet.org) | Runtime / command on Windows | Expected behavior | Lab resources / coverage |
 |---|---|---|---|---|
@@ -12,19 +12,37 @@ The updater here is deterministic; it does not need an AI credential, execute pr
 | 2 Todo service | Microsoft.Identity.Web and .MicrosoftGraph (3.6.2) | ASP.NET Core 9; `.\tests\sample\run.ps1` | Delegated Todo POST reads Graph `/me` with `User.Read` and saves enriched title | API as confidential OBO client; mock Graph in PR, real Graph only in approved lab |
 | 3 personal accounts, 4 PoP, 5 deployment | None | No independent project or solution | Documentation/extensions to preceding chapters | Deferred: no executable scenario to discover; no personal tenant or deployment provisioned |
 
-No tracked NuGet locks, test projects, agent definitions or protected pipeline YAML in the inventory baseline. Keep the existing `.NET` workflow, solution aggregator and Dependabot. Non-identity packages (including Newtonsoft.Json and System.Drawing.Common) are out of scope. Restoring legacy targets is not an endorsement of their support lifecycle. Do not silently retarget to fix a restore or runtime failure.
+No tracked NuGet locks, test projects, agent definitions or protected pipeline YAML in the inventory baseline. Keep the existing `.NET` workflow, solution aggregator and Dependabot. Non-identity packages (including Newtonsoft.Json and System.Drawing.Common) change only when NuGet requires it for the identity update. Restoring legacy targets is not an endorsement of their support lifecycle. Do not silently retarget to fix a restore or runtime failure.
 
-## Operation
+## How the updater works
 
-1. Run the [offline tests and planner](../maintenance/README.md) from the root and the [Windows sample tests](../tests/sample/run.ps1). Configure the [protected live pipeline and lab](maintenance-lab.md) separately. PR workflows need no App or lab credentials. A mocked identity or Graph response is not a desktop sign-in or live OBO.
-2. The GitHub org/repository owner verifies the `id4s-sample-maintenance-automation` installation is authorized for **only the intended repositories**, including this one. Inspect the installation in Settings, not just the public App profile. Grant contents and pull requests write, metadata read. Configure `MAINTENANCE_APP_CLIENT_ID` (variable) and `MAINTENANCE_APP_PRIVATE_KEY` (environment secret) through approved storage; never place key material in issues, logs, artifacts or fork secrets. Restrict `maintenance-publisher` to the trusted default branch and require owner approval. Do not enable until protections and installation scope are verified.
-3. Manually dispatch **Plan and publish identity dependency update** on the default branch with `upstream`. Only current, listed stable versions with verifiable source/release and compatible assets are eligible. Inspect the `dependency-plan` artifact for reason, source and per-project pins. Missing evidence/compatibility blocks; current versions or an overlapping open PR skip. A runtime migration requires separate release evidence, explicit maintainer policy/review and coordinated sample, test and CI changes.
-4. On an update, a credential-free Windows job builds and tests the bounded diff. A fresh Linux job checks out the original trusted SHA, reconstructs the edits, compares the Git tree, and rechecks the base tip, evidence and open PR files before publishing. No solution restore/build or candidate script runs in the publisher. The pinned token action verifies installation as part of minting; identity and target are checked before push. There is no PAT fallback. A moved base, duplicate, permission denial or failed build stops publication. Inspect a stranded branch if push succeeds but PR creation fails; don't force-push or repair automatically.
-5. On the generated PR, compare `gh pr view --json headRefOid` with check runs and commit statuses for that SHA. Require the sample and policy checks and the protected live context under branch protection per owner policy; missing, pending, skipped, canceled and failed are **not** passes. A successful updater run only proves publication. Do not merge automatically.
+[Update MSAL and Microsoft.Identity.Web](../.github/workflows/maintenance-update.yml) runs every Monday and on demand from the default branch.
 
-## Fork acceptance procedure
+1. **Plan (Linux, AI).** Finds newer verified stable releases. Stops with `skip` when everything is current or any open PR touches the same projects. Otherwise an AI planner proposes versions from the verified releases and their notes. A trial restore checks them for conflicts and for new or worse advisories. If that fails, the planner gets one more try with an earlier verified release that is still newer than today's pins.
+2. **Test the version changes alone (Windows, no credentials).** Builds and tests the exact base and the candidate, then records only the differences plus SDK API changes.
+3. **Adapt (Linux, AI).** An AI planner diagnoses the upgrade from that evidence. A separate AI implementer writes the edits it planned. If there are edits, they are tested and may be repaired **once**.
+4. **Validate (Windows, no credentials, no AI).** Applies the final candidate to a clean checkout, then checks scope, advisories, builds and tests, and records the Git tree.
+5. **Publish (Linux, App credentials only).** Rebuilds that exact tree without loading the projects, rechecks the base tip, releases and open PRs, and opens one PR. It never approves or merges.
 
-* Open the **draft upstream implementation PR first**. Record its head and checks. Do not merge to enable testing.
-* Have an independent owner review that exact implementation before installing it on the fork default branch. Record the reviewed SHA and any fork-only baseline commits. The workflow pairs mode with immutable repository ID and name; `fork-validation` cannot target upstream. In the allowlisted fork only, set `MAINTENANCE_FORK_VALIDATION=true`. Restrict `maintenance-fork-publisher` to its reviewed default branch with required reviewers. Set `MAINTENANCE_FORK_APP_SLUG` to an independently owned fork-only App; **not** the upstream App. Configure the two publisher inputs there with that App's ID/key. Verify its installation has no upstream access. The lab/service connection must also be fork-only. Never copy upstream credentials, change fork PR trust settings or run unreviewed code with secrets.
-* On a reviewed fork baseline with all scoped pins current, dispatch in fork mode. Expect `skip: current`, zero published PRs. If the latest release is incompatible, record `BLOCKED`, not a synthetic pass. On a separately reviewed baseline with a controlled older compatible pin, expect exactly one App-authored PR, head and base both in the fork. Repeat dispatch with that PR open: expect `skip: overlap`, no second updater PR. Verify the generated PR head, App author, build/mock checks and protected terminal live status, including a controlled failure when approved.
-* Append links, baseline/head SHAs and `PASS`, `FAIL`, `BLOCKED` or `NOT RUN` per leg to the upstream draft. Without approvals, retain local offline evidence and stop. Close only disposable test PRs and remove only test-owned branches/resources after recording evidence. Leave the implementation draft open.
+Agents can only view and search copied public files. They have no shell, no network tools and no publication credentials. The [enforced rules](../maintenance/README.md#rules-enforced-by-code-not-by-the-agents) apply to everything they return.
+
+The earlier-release fallback covers restore and advisory failures. If an update still breaks builds or tests after the repair, the run fails for a maintainer to look at; no PR opens.
+
+## Setup
+
+* **AI access.** Copilot requests must be allowed for the repository's Actions job token (`copilot-requests: write`). There is no AI secret.
+* **Publisher.** Create environment `maintenance-publisher`, limited to the default branch. Add variable `MAINTENANCE_APP_CLIENT_ID` and secret `MAINTENANCE_APP_PRIVATE_KEY`. The GitHub App needs contents and pull requests write, and must be installed on this repository. Upstream accepts only the `id4s-sample-maintenance-automation` App. The acceptance fork accepts only the App named in its `FORK_MAINTENANCE_APP_SLUG` variable. There is no token fallback.
+* **Dependabot.** [dependabot.yml](../.github/dependabot.yml) also updates `Microsoft.Identity*`. Its open PRs count as overlapping, so this updater skips until they are merged or closed. Once the publisher works, choose one: remove the `nuget` entry from Dependabot, or keep Dependabot as the primary updater.
+* **Live coverage.** PR checks use mocked tokens and Graph. Desktop sign-in is not automated. Configure the [protected live pipeline](maintenance-lab.md) separately.
+
+## When a run stops
+
+| Result | Meaning |
+|---|---|
+| `skip: current` or `skip: overlap` | Nothing to do. The summary lists any overlapping PRs |
+| Plan fails | Release, advisory or Copilot evidence is missing, or both releases were rejected |
+| Diagnose fails with "trusted base fails its own checks" | Fix the default branch first |
+| Validate fails | The update needs a maintainer. Artifacts hold the plan, edits and test results |
+| Publish fails | App not installed or misconfigured, or the default branch moved. Rerun after fixing |
+
+If the push succeeds but opening the PR fails, inspect and delete the `maintenance/identity-*` branch before rerunning. Before merging a generated PR, confirm its checks passed on the exact head commit and review any AI-written source changes.
