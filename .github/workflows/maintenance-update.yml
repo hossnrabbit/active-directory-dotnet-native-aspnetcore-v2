@@ -1,0 +1,214 @@
+name: Update MSAL and Microsoft.Identity.Web
+
+on:
+  schedule:
+    - cron: '23 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-maintenance
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: AI version proposal and release checks
+    # Upstream and its acceptance fork only. Other forks never run or spend AI requests.
+    if: >-
+      contains(fromJSON('["128865015", "1498176153"]'), github.repository_id) &&
+      (github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      pull-requests: read
+      copilot-requests: write
+    outputs:
+      status: ${{ steps.plan.outputs.status }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: 9.0.x
+      - id: plan
+        name: Discover, propose and audit versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          PUBLIC_SAMPLE=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.visibility == "public"')
+          export PUBLIC_SAMPLE
+          python3 maintenance/agents.py plan --output "$RUNNER_TEMP/candidate"
+          plan="$RUNNER_TEMP/candidate/plan.json"
+          echo "status=$(jq -er .status "$plan")" >> "$GITHUB_OUTPUT"
+          jq -r '"\(.status): \(.reason) \(.overlap | map("#\(.)") | join(" "))",
+                 (.changes + .required | .[] | "* \(.path): \(.package) \(.old) -> \(.new)")' "$plan" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate/*.json
+          if-no-files-found: error
+
+  adapt:
+    name: Dependency-only test and AI fix
+    needs: plan
+    if: needs.plan.outputs.status == 'update'
+    permissions:
+      contents: read
+      copilot-requests: write
+    uses: ./.github/workflows/maintenance-repair.yml
+    with:
+      output: edits-1
+
+  retry:
+    name: Test the fix and repair once
+    needs: adapt
+    if: needs.adapt.outputs.edited == 'true'
+    permissions:
+      contents: read
+      copilot-requests: write
+    uses: ./.github/workflows/maintenance-repair.yml
+    with:
+      previous: edits-1
+      output: edits-2
+
+  validate:
+    name: Independent build, tests, scope and advisories
+    needs: [adapt, retry]
+    if: ${{ !cancelled() && needs.adapt.result == 'success' && (needs.retry.result == 'success' || needs.retry.result == 'skipped') }}
+    runs-on: windows-2022
+    timeout-minutes: 40
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.retry.result == 'success' && 'edits-2' || 'edits-1' }}
+          path: ${{ runner.temp }}/edits
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: 9.0.x
+      - name: Apply the exact candidate and check its scope
+        shell: bash
+        run: |
+          git worktree add --quiet --detach "$RUNNER_TEMP/base" "$GITHUB_SHA"
+          python maintenance/dependencies.py apply --plan "$RUNNER_TEMP/candidate/plan.json" --edits "$RUNNER_TEMP/edits/edits.json"
+          python maintenance/dependencies.py check --plan "$RUNNER_TEMP/candidate/plan.json" --edits "$RUNNER_TEMP/edits/edits.json" --base "$GITHUB_SHA"
+      - name: Block new or worse production advisories
+        shell: bash
+        run: python maintenance/audit.py --base-root "$RUNNER_TEMP/base" --output "$RUNNER_TEMP/audit.json"
+      - name: Build and exercise both sample pairs without credentials
+        run: .\tests\sample\run.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && env.SAMPLE_RESULTS != ''
+        with:
+          name: candidate-scenarios
+          path: ${{ env.SAMPLE_RESULTS }}/*.json
+          if-no-files-found: error
+      - id: tree
+        name: Recheck the tested files and record their Git tree
+        shell: bash
+        run: |
+          python maintenance/dependencies.py check --plan "$RUNNER_TEMP/candidate/plan.json" --edits "$RUNNER_TEMP/edits/edits.json" --base "$GITHUB_SHA"
+          git add -u
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: validated
+          path: |
+            ${{ runner.temp }}/candidate/plan.json
+            ${{ runner.temp }}/edits/edits.json
+            ${{ runner.temp }}/audit.json
+          if-no-files-found: error
+
+  publish:
+    name: Publish the exact validated tree
+    needs: validate
+    if: ${{ !cancelled() && needs.validate.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    environment: maintenance-publisher
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: validated
+          path: ${{ runner.temp }}/validated
+      - name: Reconstruct validated tree without loading candidate projects
+        env:
+          VALIDATED_TREE: ${{ needs.validate.outputs.tree }}
+          GH_TOKEN: ${{ github.token }}
+          FORK_APP: ${{ vars.FORK_MAINTENANCE_APP_SLUG }}
+          CLIENT_ID: ${{ vars.MAINTENANCE_APP_CLIENT_ID }}
+        run: |
+          app=id4s-sample-maintenance-automation
+          if [[ "$GITHUB_REPOSITORY_ID" == 1498176153 ]]; then
+            [[ "$FORK_APP" =~ ^[a-z0-9-]+$ && "$FORK_APP" != "$app" ]]
+            app="$FORK_APP"
+          fi
+          if [[ -z "$CLIENT_ID" ]]; then echo "::error::MAINTENANCE_APP_CLIENT_ID is not configured"; exit 1; fi
+          echo "EXPECTED_APP=$app" >> "$GITHUB_ENV"
+          validated="$RUNNER_TEMP/validated"
+          args=(--plan "$validated/candidate/plan.json" --edits "$validated/edits/edits.json")
+          python3 maintenance/dependencies.py apply "${args[@]}"
+          python3 maintenance/dependencies.py check "${args[@]}" --base "$GITHUB_SHA"
+          git add -u
+          tree=$(git write-tree)
+          test "$tree" = "$VALIDATED_TREE"
+          export BRANCH="maintenance/identity-${tree:0:16}"
+          echo "BRANCH=$BRANCH" >> "$GITHUB_ENV"
+          echo "BASE=$(jq -er .branch "$validated/candidate/plan.json")" >> "$GITHUB_ENV"
+          python3 .github/scripts/dependency-pr.py "$validated/candidate/plan.json" "$validated/edits/edits.json" \
+            "$validated/audit.json" > "$RUNNER_TEMP/pr.md"
+      - id: recheck
+        name: Recheck remote tip, release evidence and open PR files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          code=0
+          python3 maintenance/dependencies.py recheck --plan "$RUNNER_TEMP/validated/candidate/plan.json" \
+            --edits "$RUNNER_TEMP/validated/edits/edits.json" --base "$GITHUB_SHA" || code=$?
+          if [[ "$code" == 3 ]]; then
+            echo "Skipped: an overlapping PR was opened during validation" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          test "$code" = 0
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+      # Without owner/repositories, the action scopes the token to this repository only.
+      - id: app
+        if: steps.recheck.outputs.publish == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MAINTENANCE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MAINTENANCE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open the pull request in this repository
+        if: steps.recheck.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          test "$SLUG" = "$EXPECTED_APP"
+          git -c user.name="$SLUG[bot]" -c user.email="$SLUG[bot]@users.noreply.github.com" \
+            commit --quiet -m "Update MSAL and Microsoft.Identity.Web"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push \
+            "https://github.com/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$BRANCH"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$BRANCH" \
+            --title "Update MSAL and Microsoft.Identity.Web" --body-file "$RUNNER_TEMP/pr.md" | tee -a "$GITHUB_STEP_SUMMARY"
